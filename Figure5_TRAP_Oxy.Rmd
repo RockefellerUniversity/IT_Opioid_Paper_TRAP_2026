@@ -1,0 +1,516 @@
+---
+title: "Ines differential analysis - Oxy"
+date: "`r Sys.Date()`"
+output: 
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = F, message = F, warning=F, cache=F)
+```
+
+```{r}
+library(DESeq2)
+library(dplyr)
+library(tibble)
+library(org.Mm.eg.db)
+library(DT)
+library(ggplot2)
+library(plotly)
+library(tidyr)
+library(ComplexHeatmap)
+library(circlize)
+library(ggrepel)
+```
+
+```{r}
+output_dir <- "figure5_output"
+dir.create(output_dir)
+
+```
+
+```{r}
+dds_in <- readRDS("data/dds_Gpr151_TRAP.rds")
+# one size-factor call over all IP and INPUT samples; every model below subsets this object and
+# carries the same normalization (DESeq() keeps existing factors rather than re-estimating)
+design(dds_in) <- ~1
+assays(dds_in)[["normalizationFactors"]] <- NULL
+dds_in <- estimateSizeFactors(dds_in)
+```
+
+
+```{r}
+# make ens to symbol map
+ens_ids <- rownames(dds_in)
+
+ens_sym_map <- AnnotationDbi::select(org.Mm.eg.db, keytype = "ENSEMBL", keys = ens_ids, columns = "SYMBOL") %>%
+  dplyr::filter(!is.na(SYMBOL)) %>%
+  dplyr::arrange(SYMBOL) %>%  # deterministic tie-break for ENSEMBL IDs mapping to >1 symbol --
+                              # alphabetically first, rather than whichever row the SQL query
+                              # happened to return first (not guaranteed reproducible otherwise)
+  distinct(ENSEMBL, .keep_all = TRUE)
+
+# genes encoded on the mitochondrial genome, identified by chromosome rather than symbol (the symbol
+# map can return legacy all-caps names like COX3 instead of mt-Co3). TRAP tags cytosolic ribosomes,
+# but these mRNAs are translated on mitochondrial ribosomes, so their IP signal is carry-over
+# background rather than Gpr151-cell translation -- excluded from the DE models below
+mt_ids <- AnnotationDbi::select(org.Mm.eg.db, keytype = "ENSEMBL", keys = ens_ids, columns = "CHR") %>%
+  dplyr::filter(CHR == "MT") %>%
+  dplyr::pull(ENSEMBL) %>%
+  unique()
+```
+
+
+# **Sample information**
+```{r}
+datatable(colData(dds_in) %>% data.frame %>% arrange(sample_type, genotype, condition, sample_id),
+          options = list(scrollX = T)) 
+```
+
+# **DE analysis of IP samples**
+
+## Compare GPR151KO vs WT only in IP samples
+
+```{r}
+dds_ko_ip <- dds_in[, colData(dds_in)$sample_type == "IP"]
+# pre-filter: keep genes with >= 10 raw counts in every replicate of at least one geno_cond group.
+# With n = 2 per group, DESeq2 can't flag/replace outliers (Cook's needs >= 3 replicates) and
+# gene-wise dispersions are shrunk hard toward the trend, so a gene "on" in a single sample can
+# get a huge LFC with a tiny p-value (e.g. Gm12918: counts only in 14707 and 14713, one per Oxy
+# group, zeros elsewhere -> LFC ~30, p ~ 1e-9). Requiring a full group to express the gene still
+# admits genuine on/off genes but drops single-sample spikes. Normalization factors were computed
+# on all genes above and are carried through the row subset.
+keep_full_group <- function(dds, min_count = 10) {
+  grp     <- droplevels(factor(colData(dds)$geno_cond))
+  expr_ok <- counts(dds) >= min_count
+  keep    <- rep(FALSE, nrow(expr_ok))
+  for (g in levels(grp)) {
+    keep <- keep | rowSums(expr_ok[, grp == g, drop = FALSE]) == sum(grp == g)
+  }
+  keep
+}
+
+keep_ip <- keep_full_group(dds_ko_ip) & !rownames(dds_ko_ip) %in% mt_ids
+
+dds_ko_ip <- dds_ko_ip[keep_ip, ]
+design(dds_ko_ip) <- ~condition + genotype
+dds_ko_ip <- DESeq(dds_ko_ip)
+
+# IP model looking at genotype pasted to condition in one grouping column, 
+# fit here rather than in the Oxy vs NaCl section below because the KO vs WT
+# genes-of-interest plots (next section) use its per-condition contrasts
+dds_int_ip <- dds_in[, colData(dds_in)$sample_type == "IP"]
+dds_int_ip <- dds_int_ip[keep_ip, ]
+colData(dds_int_ip)$geno_cond <- droplevels(factor(colData(dds_int_ip)$geno_cond))
+design(dds_int_ip) <- ~geno_cond
+dds_int_ip <- DESeq(dds_int_ip)
+```
+
+```{r}
+ko_vs_wt_ip <- results(dds_ko_ip, name = "genotype_GPR151KO_vs_WT") %>%
+  data.frame() %>%
+  dplyr::filter(!is.na(stat)) %>%
+  rownames_to_column("gene_id") %>%
+  inner_join(ens_sym_map, by = c("gene_id" = "ENSEMBL")) %>%
+  dplyr::rename(gene_symbol = SYMBOL) %>%
+  dplyr::relocate(gene_symbol, .after = "gene_id") %>%
+  dplyr::arrange(pvalue)
+rio::export(ko_vs_wt_ip, file.path(output_dir, "oxy_KO_vs_WT_IP_DEG.xlsx"))
+
+datatable(ko_vs_wt_ip, options = list(scrollX = T)) %>%
+  formatRound(columns = c("baseMean", "log2FoldChange", "lfcSE", "stat")) %>%
+  formatSignif(columns = c("pvalue", "padj"))
+```
+
+```{r fig.width=7, fig.height=5}
+volcano_dat <- ko_vs_wt_ip %>%
+  dplyr::mutate(
+    significant = !is.na(padj) & padj < 0.05,
+    label = ifelse(gene_symbol == "Gpr151", gene_symbol, NA)
+  )
+
+p_volc <- ggplot(volcano_dat, aes(x = log2FoldChange, y = -log10(pvalue), color = significant, label = gene_symbol)) +
+  geom_point(alpha = 0.5, size = 1) +
+  geom_label_repel(aes(label = label), na.rm = TRUE, color = "black", size = 3,
+                   box.padding = 0.5, max.overlaps = Inf) +
+  scale_color_manual(values = c("FALSE" = "grey60", "TRUE" = "#D73027"),
+                     name = "padj < 0.05") +
+  theme_classic() +
+  labs(title = "KO vs WT - IP samples (label-corrected)",
+       x = "log2 fold change", y = "-log10(p-value)")
+```
+
+```{r}
+ggplotly(p_volc)
+#
+```
+
+### GPR151KO vs WT - genes of interest (IP)
+
+```{r, fig.width = 6.5, fig.height = 4, warning = TRUE}
+goi <- c("Gpr151", "Oprm1", "Chat", "Slc18a3", "Tac2", "Chrnb4", "Chrna3")
+
+# minimum detectable fold change: the true effect this gene's SE gives 80% power to detect at
+# two-sided alpha = 0.05 under the Wald test -- i.e. 2^((z_0.975 + z_0.80) * lfcSE). Unshrunken
+# LFCs are used so the CI bars agree with the Wald p-values (shrinkage changes the SE too).
+# Gpr151 here is gene-level, so it will understate the KO if only one exon is deleted.
+z_ci   <- qnorm(0.975)
+z_mdfc <- qnorm(0.975) + qnorm(0.80)
+
+summarise_goi_res <- function(res, cond_label, genes) {
+  res %>%
+    data.frame() %>%
+    rownames_to_column("gene_id") %>%
+    inner_join(ens_sym_map, by = c("gene_id" = "ENSEMBL")) %>%
+    dplyr::filter(SYMBOL %in% genes) %>%
+    dplyr::transmute(gene_symbol = SYMBOL,
+                     log2FoldChange, lfcSE, pvalue, padj,
+                     ci_low  = log2FoldChange - z_ci * lfcSE,
+                     ci_high = log2FoldChange + z_ci * lfcSE,
+                     mdfc    = 2^(z_mdfc * lfcSE),
+                     condition = cond_label)
+}
+
+combine_goi_lfc <- function(nacl_df, oxy_df, genes) {
+  combined <- bind_rows(nacl_df, oxy_df) %>%
+    dplyr::mutate(gene_symbol = factor(gene_symbol, levels = rev(genes)),
+                  condition   = factor(condition, levels = c("NaCl", "Oxy")),
+                  sig         = !is.na(padj) & padj < 0.05)
+  missing_genes <- setdiff(genes, as.character(combined$gene_symbol))
+  if (length(missing_genes) > 0) {
+    warning("Not found in results: ", paste(missing_genes, collapse = ", "))
+  }
+  combined
+}
+
+goi_lfc_nacl <- results(dds_int_ip, contrast = c("geno_cond", "GPR151KO_NaCl", "WT_NaCl")) %>%
+  summarise_goi_res("NaCl", goi)
+goi_lfc_oxy  <- results(dds_int_ip, contrast = c("geno_cond", "GPR151KO_Oxy", "WT_Oxy")) %>%
+  summarise_goi_res("Oxy", goi)
+
+goi_lfc <- combine_goi_lfc(goi_lfc_nacl, goi_lfc_oxy, goi)
+
+x_lim <- max(abs(c(goi_lfc$ci_low, goi_lfc$ci_high)), na.rm = TRUE) * 1.1
+
+cond_labels <- c(NaCl = "under NaCl", Oxy = "under Oxy")
+
+# x-limits are computed from both conditions and shared by every plot below, so the separate
+# NaCl and Oxy panels stay on the same scale and remain directly comparable
+plot_goi_lfc <- function(df, x_lim) {
+  mdfc_x <- x_lim * 1.15
+  ggplot(df, aes(x = log2FoldChange, y = gene_symbol, colour = sig)) +
+    geom_vline(xintercept = 0, linetype = "dashed", colour = "grey60") +
+    geom_linerange(aes(xmin = ci_low, xmax = ci_high), linewidth = 1) +
+    geom_point(size = 3) +
+    geom_text(aes(x = mdfc_x, label = sprintf("%.2fx", mdfc)),
+              colour = "grey40", hjust = 0, size = 3.5) +
+    scale_colour_manual(values = c(`TRUE` = "red", `FALSE` = "black"), guide = "none") +
+    coord_cartesian(xlim = c(-x_lim, x_lim), clip = "off") +
+    labs(x = expression(log[2] ~ "fold change, " * italic(Gpr151) * "-KO vs WT"),
+         y = NULL,
+         caption = "Bars: 95% CI. Right column: min. detectable fold change (80% power, alpha = 0.05)") +
+    theme_classic(base_size = 13) +
+    theme(axis.text.y = element_text(face = "italic"),
+          plot.margin = margin(5.5, 60, 5.5, 5.5))
+}
+
+for (cond in names(cond_labels)) {
+  p_goi_cond <- plot_goi_lfc(dplyr::filter(goi_lfc, condition == cond), x_lim) +
+    ggtitle(cond_labels[[cond]])
+  # ggsave(file.path(output_dir, paste0("goi_KOvsWT_IP_lfc_CI_", cond, ".pdf")),
+  #        p_goi_cond, width = 6.5, height = 4)
+  print(p_goi_cond)
+}
+
+# pooled KO effect across NaCl and Oxy from the additive ~condition + genotype IP model: assumes
+# the KO effect is the same under both conditions. The per-condition plots above are consistent
+# with that for these genes but can't confirm it (n = 2 per arm, wide CIs) -- this is an
+# assumption, not a tested result. Pooling roughly doubles n per genotype, so CIs and min.
+# detectable FC shrink relative to the per-condition estimates
+goi_lfc_pooled <- results(dds_ko_ip, name = "genotype_GPR151KO_vs_WT") %>%
+  summarise_goi_res("Pooled", goi) %>%
+  dplyr::mutate(gene_symbol = factor(gene_symbol, levels = rev(goi)),
+                sig         = !is.na(padj) & padj < 0.05)
+
+x_lim_pooled <- max(abs(c(goi_lfc_pooled$ci_low, goi_lfc_pooled$ci_high)), na.rm = TRUE) * 1.1
+
+p_goi_forest_pooled <- plot_goi_lfc(goi_lfc_pooled, x_lim_pooled) +
+  ggtitle("NaCl + Oxy pooled (~condition + genotype)")
+
+ggsave(file.path(output_dir, "goi_KOvsWT_IP_OxyNaClPooled_lfc_CI.pdf"), p_goi_forest_pooled,
+       width = 6.5, height = 4)
+
+p_goi_forest_pooled
+
+```
+
+
+
+```{r, include=F, fig.width = 6.5, fig.height = 4}
+### GPR151KO vs WT - genes of interest (check in input)
+
+# composition check for the IP plot above: if these markers don't differ by genotype in bulk
+# INPUT, KO and WT dissections captured comparable tissue, so an IP-only KO effect (or null)
+# isn't explained by dissection/composition. Gpr151 is kept -- the KO is in every cell, so it
+# should drop here too, giving a second KO validation independent of the IP
+dds_int_input <- dds_in[, colData(dds_in)$sample_type == "INPUT"]
+# same n = 2 single-sample-spike filter as the IP models (see keep_full_group), computed on INPUT
+keep_input    <- keep_full_group(dds_int_input) & !rownames(dds_int_input) %in% mt_ids
+dds_int_input <- dds_int_input[keep_input, ]
+colData(dds_int_input)$geno_cond <- droplevels(factor(colData(dds_int_input)$geno_cond))
+design(dds_int_input) <- ~geno_cond
+dds_int_input <- DESeq(dds_int_input)
+
+goi_input_nacl <- results(dds_int_input, contrast = c("geno_cond", "GPR151KO_NaCl", "WT_NaCl")) %>%
+  summarise_goi_res("NaCl", goi)
+goi_input_oxy  <- results(dds_int_input, contrast = c("geno_cond", "GPR151KO_Oxy", "WT_Oxy")) %>%
+  summarise_goi_res("Oxy", goi)
+
+goi_lfc_input <- combine_goi_lfc(goi_input_nacl, goi_input_oxy, goi)
+
+# own x-limits rather than the IP plot's: INPUT SEs for these Gpr151-cell markers will differ
+# (lower expression in bulk tissue), so a shared scale could clip the INPUT bars
+x_lim_input <- max(abs(c(goi_lfc_input$ci_low, goi_lfc_input$ci_high)), na.rm = TRUE) * 1.1
+
+x_lab_input <- expression(log[2] ~ "fold change in INPUT, " * italic(Gpr151) * "-KO vs WT")
+
+for (cond in names(cond_labels)) {
+  p_goi_cond_input <- plot_goi_lfc(dplyr::filter(goi_lfc_input, condition == cond), x_lim_input) +
+    labs(x = x_lab_input) +
+    ggtitle(cond_labels[[cond]])
+  # ggsave(file.path(output_dir, paste0("goi_KOvsWT_INPUT_lfc_CI_", cond, ".pdf")),
+  #        p_goi_cond_input, width = 6.5, height = 4)
+  print(p_goi_cond_input)
+}
+
+# pooled KO effect across NaCl and Oxy in INPUT, mirroring the IP pooled plot: needs its own
+# additive fit since dds_int_input is ~geno_cond (no pooled genotype coefficient). With n = 2
+# per geno_cond group in INPUT, pooling gives n = 4 per genotype
+dds_ko_input <- dds_in[, colData(dds_in)$sample_type == "INPUT"]
+dds_ko_input <- dds_ko_input[keep_input, ]
+design(dds_ko_input) <- ~condition + genotype
+dds_ko_input <- DESeq(dds_ko_input)
+
+goi_lfc_input_pooled <- results(dds_ko_input, name = "genotype_GPR151KO_vs_WT") %>%
+  summarise_goi_res("Pooled", goi) %>%
+  dplyr::mutate(gene_symbol = factor(gene_symbol, levels = rev(goi)),
+                sig         = !is.na(padj) & padj < 0.05)
+
+x_lim_input_pooled <- max(abs(c(goi_lfc_input_pooled$ci_low, goi_lfc_input_pooled$ci_high)),
+                          na.rm = TRUE) * 1.1
+
+p_goi_forest_input_pooled <- plot_goi_lfc(goi_lfc_input_pooled, x_lim_input_pooled) +
+  labs(x = x_lab_input) +
+  ggtitle("NaCl + Oxy pooled (~condition + genotype)")
+
+p_goi_forest_input_pooled
+
+```
+
+
+
+# **Analyses controlling for INPUT**
+
+## DE analysis - Oxy vs NaCl in IP, controlling for INPUT
+
+```{r}
+dds_inpCor <- dds_in[, colData(dds_in)$sample_type %in% c("IP", "INPUT")]
+# the IP/INPUT-ratio interaction needs the gene measurable in both fractions, so require it to pass
+# the full-group filter in IP and in INPUT
+keep_inpcor     <- keep_ip & keep_input
+dds_inpCor <- dds_inpCor[keep_inpcor, ]
+colData(dds_inpCor)$sample_type <- relevel(colData(dds_inpCor)$sample_type, ref = "INPUT")
+colData(dds_inpCor)$geno_cond <- factor(colData(dds_inpCor)$geno_cond,
+                                             levels = c("WT_NaCl", "WT_Oxy", "GPR151KO_NaCl", "GPR151KO_Oxy"))
+design(dds_inpCor) <- ~ geno_cond + sample_type + sample_type:geno_cond
+dds_inpCor <- DESeq(dds_inpCor)
+# verify: resultsNames(dds_inpCor)
+```
+
+### Oxy vs NaCl - WT (input-corrected)
+
+```{r}
+oxy_vs_nacl_wt_inp <- results(dds_inpCor, name = "geno_condWT_Oxy.sample_typeIP") %>%
+  data.frame() %>%
+  dplyr::filter(!is.na(stat)) %>%
+  rownames_to_column("gene_id") %>%
+  inner_join(ens_sym_map, by = c("gene_id" = "ENSEMBL")) %>%
+  dplyr::rename(gene_symbol = SYMBOL) %>%
+  dplyr::relocate(gene_symbol, .after = "gene_id") %>%
+  dplyr::arrange(pvalue)
+rio::export(oxy_vs_nacl_wt_inp, file.path(output_dir, "oxy_Oxy_vs_NaCl_WT_IP_inputCorrected_DEG.xlsx"))
+
+datatable(oxy_vs_nacl_wt_inp, options = list(scrollX = T)) %>%
+  formatRound(columns = c("baseMean", "log2FoldChange", "lfcSE", "stat")) %>%
+  formatSignif(columns = c("pvalue", "padj"))
+```
+
+```{r}
+x_lab_inpcor <- "log2 fold change in IP/INPUT ratio"
+```
+
+
+```{r}
+# pulled here, before the KO section refits dds_inpCor with GPR151KO_NaCl as the reference:
+# after that refit this coefficient no longer exists (and geno_cond_KObaseWT_Oxy.* is WT_Oxy vs
+# KO_NaCl, not the WT Oxy-vs-NaCl effect); plotted alongside KO further down on a shared x-scale
+goi_oxyeff_wt_inp <- results(dds_inpCor, name = "geno_condWT_Oxy.sample_typeIP") %>%
+  summarise_goi_res("WT", goi)
+```
+
+
+### Oxy vs NaCl - GPR151KO (input-corrected)
+
+```{r}
+
+colData(dds_inpCor)$geno_cond_KObase <- factor(colData(dds_inpCor)$geno_cond,
+                                             levels = c("GPR151KO_NaCl", "GPR151KO_Oxy","WT_NaCl", "WT_Oxy"))
+design(dds_inpCor) <- ~ geno_cond_KObase + sample_type + sample_type:geno_cond_KObase
+dds_inpCor <- DESeq(dds_inpCor)
+# verify: resultsNames(dds_inpCor)
+```
+
+```{r}
+oxy_vs_nacl_ko_inp <- results(dds_inpCor, name = "geno_cond_KObaseGPR151KO_Oxy.sample_typeIP") %>%
+  data.frame() %>%
+  dplyr::filter(!is.na(stat)) %>%
+  rownames_to_column("gene_id") %>%
+  inner_join(ens_sym_map, by = c("gene_id" = "ENSEMBL")) %>%
+  dplyr::rename(gene_symbol = SYMBOL) %>%
+  dplyr::relocate(gene_symbol, .after = "gene_id") %>%
+  dplyr::arrange(pvalue)
+rio::export(oxy_vs_nacl_ko_inp, file.path(output_dir, "oxy_Oxy_vs_NaCl_KO_IP_inputCorrected_DEG.xlsx"))
+
+datatable(oxy_vs_nacl_ko_inp, options = list(scrollX = T)) %>%
+  formatRound(columns = c("baseMean", "log2FoldChange", "lfcSE", "stat")) %>%
+  formatSignif(columns = c("pvalue", "padj"))
+```
+
+
+### Oxy vs NaCl - genes of interest (input-corrected)
+
+```{r, fig.width = 6.5, fig.height = 4, warning = TRUE}
+goi_oxyeff_ko_inp <- results(dds_inpCor,
+                             name = "geno_cond_KObaseGPR151KO_Oxy.sample_typeIP") %>%
+  summarise_goi_res("GPR151KO", goi)
+
+goi_oxyeff_inp <- bind_rows(goi_oxyeff_wt_inp, goi_oxyeff_ko_inp) %>%
+  dplyr::rename(genotype = condition) %>%
+  dplyr::mutate(gene_symbol = factor(gene_symbol, levels = rev(goi)),
+                genotype    = factor(genotype, levels = c("WT", "GPR151KO")),
+                sig         = !is.na(padj) & padj < 0.05)
+
+# genes can be absent here but present in the IP-only plots because the input-corrected model only
+# keeps genes passing the count filter in both IP and INPUT (keep_inpcor)
+missing_goi_oxyeff_inp <- setdiff(goi, as.character(goi_oxyeff_inp$gene_symbol))
+if (length(missing_goi_oxyeff_inp) > 0) {
+  warning("Not found in results: ", paste(missing_goi_oxyeff_inp, collapse = ", "))
+}
+
+# x-limits shared by WT and KO so the two panels are directly comparable, but separate from the
+# IP-only plots': the interaction SE carries both IP and INPUT variance, so these CIs will be wider
+# and the IP-only scale could clip them
+x_lim_oxyeff_inp <- max(abs(c(goi_oxyeff_inp$ci_low, goi_oxyeff_inp$ci_high)), na.rm = TRUE) * 1.1
+x_lab_oxyeff_inp <- expression(log[2] ~ "fold change in IP/INPUT ratio, Oxy vs NaCl")
+
+geno_file_labels <- c(WT = "WT", GPR151KO = "KO")
+
+for (geno in names(geno_file_labels)) {
+  p_goi_oxyeff_inp <- plot_goi_lfc(dplyr::filter(goi_oxyeff_inp, genotype == geno),
+                                   x_lim_oxyeff_inp) +
+    labs(x = x_lab_oxyeff_inp) +
+    ggtitle(paste0(geno, " (input-corrected)"))
+  if(geno == "WT"){
+    ggsave(file.path(output_dir,
+                   paste0("goi_OxyvsNaCl_IP_inputCorrected_lfc_CI_", geno_file_labels[[geno]], ".pdf")),
+         p_goi_oxyeff_inp, width = 6.5, height = 4)
+  }
+  
+  print(p_goi_oxyeff_inp)
+}
+```
+
+### Oxy vs NaCl - WT and GPR151KO volcanoes on shared axes (input-corrected)
+
+```{r}
+volc_label_genes <- c("Gpr151", "Oprm1", "Cnr1", "Chrna3", "Chrnb4", "Chat", "Slc17a7", "Tac1",
+                      "Kcnmb4", "Chrm2", "Sv2c", "Rflnb", "Calb2", "Cck")
+```
+
+```{r}
+plot_oxy_volcano <- function(res_df, title, x_lab = "log2 fold change", label_genes = NULL,
+                             x_lim = NULL, y_lim = NULL) {
+  volc_dat <- res_df %>%
+    dplyr::filter(!is.na(padj)) %>%
+    dplyr::mutate(significant = padj < 0.05)
+
+  p <- ggplot(volc_dat, aes(x = log2FoldChange, y = -log10(pvalue), color = significant)) +
+    geom_point(alpha = 0.5, size = 1.2) +
+    scale_color_manual(values = c("FALSE" = "grey60", "TRUE" = "#D73027"),
+                       name = "padj < 0.05") +
+    theme_classic() +
+    labs(title = title, x = x_lab, y = "-log10(p-value)")
+
+  if (!is.null(label_genes)) {
+    label_dat <- dplyr::filter(volc_dat, gene_symbol %in% label_genes)
+    # genes can be absent because they failed the count filter or had padj set to NA by
+    # independent filtering (volc_dat drops NA padj), not only because the symbol is wrong
+    missing_labels <- setdiff(label_genes, label_dat$gene_symbol)
+    if (length(missing_labels) > 0) {
+      warning("Not plotted in volcano: ", paste(missing_labels, collapse = ", "))
+    }
+    p <- p +
+      geom_label_repel(data = label_dat, aes(label = gene_symbol), color = "black", size = 3,
+                       box.padding = 0.5, max.overlaps = Inf)
+  }
+
+  if (!is.null(x_lim) || !is.null(y_lim)) {
+    p <- p + coord_cartesian(xlim = x_lim, ylim = y_lim)
+  }
+
+  p
+}
+
+```
+
+```{r fig.width=7, fig.height=5, warning = TRUE}
+# own limits rather than the IP-only volcanoes': ratio LFCs and p-values are on a different scale, so
+# sharing one scale with the IP-only plots could clip points or flatten these
+volc_shared_dat_inp <- bind_rows(oxy_vs_nacl_wt_inp, oxy_vs_nacl_ko_inp) %>%
+  dplyr::filter(!is.na(padj))
+x_lim_volc_inp <- c(-1, 1) * max(abs(volc_shared_dat_inp$log2FoldChange)) * 1.05
+y_lim_volc_inp <- c(0, max(-log10(volc_shared_dat_inp$pvalue)) * 1.05)
+
+volc_shared_res_inp    <- list(WT = oxy_vs_nacl_wt_inp, KO = oxy_vs_nacl_ko_inp)
+volc_shared_titles_inp <- c(WT = "Oxy vs NaCl - WT IP, input-corrected",
+                            KO = "Oxy vs NaCl - GPR151KO IP, input-corrected")
+
+for (geno in names(volc_shared_res_inp)) {
+  p_volc_shared_inp <- plot_oxy_volcano(volc_shared_res_inp[[geno]], volc_shared_titles_inp[[geno]],
+                                        x_lab = x_lab_inpcor,
+                                        x_lim = x_lim_volc_inp, y_lim = y_lim_volc_inp)
+  p_volc_shared_inp_lab <- plot_oxy_volcano(volc_shared_res_inp[[geno]], volc_shared_titles_inp[[geno]],
+                                            x_lab = x_lab_inpcor, label_genes = volc_label_genes,
+                                            x_lim = x_lim_volc_inp, y_lim = y_lim_volc_inp)
+
+  ggsave(file.path(output_dir,
+                   paste0("volcano_Oxy_vs_NaCl_", geno, "_IP_inputCorrected_sharedAxes.pdf")),
+         p_volc_shared_inp, width = 7, height = 5)
+  ggsave(file.path(output_dir,
+                   paste0("volcano_Oxy_vs_NaCl_", geno, "_IP_inputCorrected_labelGenes_sharedAxes.pdf")),
+         p_volc_shared_inp_lab, width = 7, height = 5)
+
+  print(p_volc_shared_inp)
+  print(p_volc_shared_inp_lab)
+}
+```
+
+
+# Session Info
+```{r}
+sessionInfo()
+```
+

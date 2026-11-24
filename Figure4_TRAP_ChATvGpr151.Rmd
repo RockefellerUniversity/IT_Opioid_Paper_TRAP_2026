@@ -1,0 +1,195 @@
+---
+title: "Ines Ibanez-Tallon - Figure 4"
+date: "`r Sys.Date()`"
+output: 
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = F, message = F, warning=F, cache=F)
+```
+
+```{r}
+library(DESeq2)
+library(dplyr)
+library(tibble)
+library(org.Mm.eg.db)
+library(DT)
+library(ggplot2)
+library(plotly)
+library(tidyr)
+library(ComplexHeatmap)
+library(circlize)
+```
+
+```{r}
+output_dir <- "figure4_output"
+dir.create(output_dir)
+
+```
+
+```{r}
+dds_gpr_in <- readRDS("data/dds_Gpr151_TRAP.rds")
+
+```
+
+```{r}
+# make ens to symbol map
+ens_ids <- rownames(dds_gpr_in)
+
+ens_sym_map <- AnnotationDbi::select(org.Mm.eg.db, keytype = "ENSEMBL", keys = ens_ids, columns = "SYMBOL") %>%
+  dplyr::filter(!is.na(SYMBOL)) %>%
+  dplyr::arrange(SYMBOL) %>%  # deterministic tie-break for ENSEMBL IDs mapping to >1 symbol --
+                              # alphabetically first, rather than whichever row the SQL query
+                              # happened to return first (not guaranteed reproducible otherwise)
+  distinct(ENSEMBL, .keep_all = TRUE)
+```
+
+
+```{r}
+# WT only; the GitHub dds contains only IP and INPUT
+dds_gprWT <- dds_gpr_in[, dds_gpr_in$sample_type %in% c("IP", "INPUT") & dds_gpr_in$genotype == "WT"]
+design(dds_gprWT) <- ~1
+colData(dds_gprWT)$sample_type <- droplevels(colData(dds_gprWT)$sample_type)
+colData(dds_gprWT)$genotype <- droplevels(colData(dds_gprWT)$genotype)
+colData(dds_gprWT)$condition <- droplevels(colData(dds_gprWT)$condition)
+colData(dds_gprWT)$animal_id <- droplevels(colData(dds_gprWT)$animal_id)
+
+```
+
+
+```{r}
+dds_chat <- readRDS("data/dds_ChAT_TRAP.rds")
+```
+
+
+```{r}
+dds_chatWT <- dds_chat[, dds_chat$genotype == "WT"]
+colData(dds_chatWT)$genotype <- droplevels(colData(dds_chatWT)$genotype)
+```
+
+```{r}
+# built from count matrices rather than cbind(), so the Salmon avgTxLength offset is dropped for both drivers; every
+# comparison here is within a gene, where transcript length largely cancels
+shared_genes <- intersect(rownames(dds_gprWT), rownames(dds_chatWT))
+
+counts_comb <- cbind(counts(dds_gprWT)[shared_genes, ],
+                     counts(dds_chatWT)[shared_genes, ])
+
+coldata_gpr <- colData(dds_gprWT) %>%
+  as.data.frame() %>%
+  dplyr::transmute(sample_id = as.character(sample_id), sample_type, condition, genotype, driver = "Gpr151")
+
+coldata_chat <- colData(dds_chatWT) %>%
+  as.data.frame() %>%
+  dplyr::transmute(sample_id, sample_type, condition, genotype, driver = "ChAT")
+
+coldata_comb <- bind_rows(coldata_gpr, coldata_chat) %>%
+  dplyr::mutate(driver = factor(driver, levels = c("Gpr151", "ChAT")))
+rownames(coldata_comb) <- c(colnames(dds_gprWT), colnames(dds_chatWT))
+stopifnot(identical(rownames(coldata_comb), colnames(counts_comb)))
+
+dds_comb <- DESeqDataSetFromMatrix(counts_comb, colData = coldata_comb, design = ~1)
+dds_comb <- dds_comb[rowSums(counts(dds_comb)) > 0, ]
+
+# one size-factor call over all samples, not per fraction
+dds_comb <- estimateSizeFactors(dds_comb)
+
+# blind = FALSE: blind dispersions treat IP and INPUT as replicates, so the large IP/INPUT shift would inflate the
+# dispersion trend and over-shrink every gene's VST difference toward 0
+design(dds_comb) <- ~ driver + condition + driver:sample_type
+vst_comb <- vst(dds_comb, blind = FALSE)
+```
+
+
+# **Sample information**
+```{r}
+datatable(colData(dds_comb) %>% data.frame %>% arrange(sample_id, driver, sample_type, genotype, condition),
+          options = list(scrollX = T))
+```
+
+### Habenula subregion markers - group means, z-scored per gene
+
+These markers are coming from the heatmaps from the scRNAseq data in the figure draft.
+
+1. **Normalization.** All ChAT-Cre and Gpr151-Cre WT samples (IP and input) are normalized together in a single
+   DESeq2 size-factor step, so every sample is on the same depth scale. Counts are then variance-stabilized (VST), which puts them on an approximately log2 scale and damps noise from low counts.
+2. **Group means.** For each gene (column) the z-score of the mean VST (log2 and variance stabilized) values for all samples in the group (rows) is shown.
+   
+```{r fig.width=10, fig.height=2.8}
+hb_markers <- list(
+  HbX          = c("Slc17a6", "Slc17a7", "Cartpt", "Chat", "Tac1", "Tac2"),
+  MHbVm        = c("Fgf1", "Satb1", "Igfbp7", "Lmo3", "Slc18a3", "Tcf4", "Esam"),
+  MHbVl        = c("Syt15", "Spon1", "Sema3d"),
+  MHbD         = c("Calb1", "Rprm", "Col16a1", "Adcyap1", "Wif1", "Cck"),
+  MHbS         = c("Fxyd7", "Avil", "Asic4", "Pygm"),
+  `Mixed glut` = c("Fabp5", "Rasd2", "Fxyd6"),
+  Receptors    = c("Gpr139", "Gpr151", "Oprm1")
+)
+
+# column order copied from the figure-draft snRNA heatmap so the two can be read side by side; this order mixes
+# populations, so the unsplit heatmaps follow it exactly and the split versions keep it within each population
+hb_fig_order <- c("Chat", "Fgf1", "Satb1", "Igfbp7", "Lmo3", "Slc18a3", "Tcf4", "Esam", "Gpr151", "Oprm1",
+                  "Gpr139", "Syt15", "Spon1", "Sema3d", "Calb1", "Rprm", "Col16a1", "Adcyap1", "Wif1", "Cck",
+                  "Tac1", "Tac2", "Fxyd7", "Avil", "Asic4", "Pygm", "Slc17a6", "Slc17a7", "Cartpt", "Fabp5",
+                  "Rasd2", "Fxyd6")
+stopifnot(setequal(hb_fig_order, unlist(hb_markers, use.names = FALSE)))
+
+# symbols mapping to >1 ENSEMBL ID keep the most highly expressed one, since the figure needs one column per gene
+hb_marker_df <- tibble(cluster = rep(names(hb_markers), lengths(hb_markers)),
+                       SYMBOL = unlist(hb_markers, use.names = FALSE)) %>%
+  dplyr::left_join(ens_sym_map, by = "SYMBOL") %>%
+  dplyr::filter(ENSEMBL %in% rownames(vst_comb)) %>%
+  dplyr::mutate(mean_vst = rowMeans(assay(vst_comb)[ENSEMBL, , drop = FALSE])) %>%
+  dplyr::slice_max(mean_vst, n = 1, by = SYMBOL, with_ties = FALSE) %>%
+  dplyr::arrange(match(SYMBOL, hb_fig_order))
+
+missing_markers <- setdiff(unlist(hb_markers, use.names = FALSE), hb_marker_df$SYMBOL)
+if (length(missing_markers) > 0) {
+  cat("Markers not found in dds_comb:", paste(missing_markers, collapse = ", "), "\n")
+}
+
+# population order follows the rows of the figure-draft snRNA heatmap; Receptors isn't a population there, so it goes last
+hb_split <- factor(hb_marker_df$cluster,
+                   levels = c("MHbVm", "MHbVl", "MHbD", "MHbS", "HbX", "Mixed glut", "Receptors"))
+
+marker_vst <- assay(vst_comb)[hb_marker_df$ENSEMBL, , drop = FALSE]
+
+group_lab <- paste0(dds_comb$driver, "-Cre ", ifelse(dds_comb$sample_type == "IP", "IP", "input"))
+group_order <- c("ChAT-Cre IP", "ChAT-Cre input", "Gpr151-Cre IP", "Gpr151-Cre input")
+
+group_mean_vst <- sapply(group_order, function(g) rowMeans(marker_vst[, group_lab == g, drop = FALSE]))
+hb_mat <- scale(t(group_mean_vst))
+colnames(hb_mat) <- hb_marker_df$SYMBOL
+
+ht_hb_means <- Heatmap(hb_mat,
+                       name = "z-score\n(mean VST)",
+                       col = colorRamp2(c(-1.5, 0, 1.5), c("blue", "white", "red")),
+                       cluster_rows = FALSE,
+                       cluster_columns = FALSE,
+                       column_names_gp = gpar(fontsize = 8, fontface = "italic"),
+                       row_names_side = "left",
+                       rect_gp = gpar(col = "grey90"))
+
+draw(ht_hb_means,
+     column_title = "Habenula subregion markers: mean VST per group, z-scored across groups",
+     column_title_gp = gpar(fontsize = 11, fontface = "bold"))
+```
+
+```{r}
+pdf(file.path(output_dir, "hb_markers_group_means.pdf"), width = 10, height = 2.8)
+draw(ht_hb_means,
+     column_title = "Habenula subregion markers: mean VST per group, z-scored across groups",
+     column_title_gp = gpar(fontsize = 11, fontface = "bold"))
+dev.off()
+```
+
+
+# Session Info
+```{r}
+sessionInfo()
+```
+
